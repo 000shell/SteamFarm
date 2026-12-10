@@ -310,64 +310,79 @@ impl App {
     }
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
+        // Row 1: brand and credits on the left, search and add on the right.
         ui.horizontal(|ui| {
-            ui.label(RichText::new("SteamFarm").size(20.0).strong().color(ACCENT));
-            ui.label(RichText::new("by mzeera  |  Discord: 8gwg").size(11.0).color(MUTED));
-            ui.add_space(12.0);
-            ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search games").desired_width(240.0));
-            ui.add(egui::TextEdit::singleline(&mut self.add_id).hint_text("AppID").desired_width(80.0));
-            if ui.button("Add").clicked() {
-                match self.add_id.trim().parse::<u32>() {
-                    Ok(id) if !self.games.iter().any(|g| g.appid == id) => {
-                        self.games.insert(0, Game { appid: id, name: String::new(), cover: None });
-                        self.fetch_missing_names();
-                        self.selected = Some(id);
-                        self.add_id.clear();
-                    }
-                    Ok(id) => self.selected = Some(id),
-                    Err(_) => self.notify("Invalid AppID", false),
-                }
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let mut hide = HIDE_TOASTS.load(std::sync::atomic::Ordering::Relaxed);
-                if ui.checkbox(&mut hide, "Hide achievement popups").changed() {
-                    HIDE_TOASTS.store(hide, std::sync::atomic::Ordering::Relaxed);
-                    let _ = if hide { std::fs::write(hide_toasts_flag(), "") } else { std::fs::remove_file(hide_toasts_flag()) };
-                }
-                ui.menu_button("Quiet mode", |ui| {
-                    let mut cap = quiet::cpu_capped();
-                    if ui.checkbox(&mut cap, format!("Limit CPU to {}% (slower fans)", quiet::CPU_CAP)).changed() && !quiet::set_cpu_cap(cap) {
-                        self.notify("Could not change the power plan", false);
-                    }
-                    if ui.button("Close other apps...").clicked() {
-                        self.close_apps = Some(quiet::open_apps().into_iter().map(|a| (a, true)).collect());
-                        ui.close();
-                    }
-                    if ui.button("Turn screen off").clicked() {
-                        quiet::screen_off();
-                        ui.close();
-                    }
-                    ui.label(RichText::new("While games idle, the PC does not go to sleep.").size(11.0).color(MUTED));
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.label(RichText::new("SteamFarm").size(22.0).strong().color(ACCENT));
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.label(RichText::new("by").size(11.0).color(MUTED));
+                    ui.label(RichText::new("mzeera").size(11.0).strong().color(Color32::from_gray(210)));
+                    ui.label(RichText::new("   Discord").size(11.0).color(MUTED));
+                    ui.label(RichText::new("8gwg").size(11.0).strong().color(Color32::from_gray(210)));
                 });
-                ui.separator();
-                let busy = self.bulk.is_some();
-                if ui.add_enabled(!busy, egui::Button::new("Unlock all achievements in every game")).clicked() {
-                    self.confirm_bulk = true;
-                }
-                if let Some((done, total, _, _)) = self.bulk {
-                    ui.spinner();
-                    ui.label(RichText::new(format!("Unlocking {done}/{total}")).color(ACCENT));
-                }
-                ui.separator();
-                if !self.idling.is_empty() && ui.add(egui::Button::new(RichText::new("Stop all").color(DANGER))).clicked() {
-                    self.stop_all();
-                }
-                if ui.button("Idle all").clicked() {
-                    self.idle_all();
-                }
-                let color = if self.idling.is_empty() { MUTED } else { ACCENT };
-                ui.label(RichText::new(format!("Idling {}/{MAX_IDLE}", self.idling.len())).color(color));
             });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let add = ui.button("Add").clicked();
+                ui.add(egui::TextEdit::singleline(&mut self.add_id).hint_text("AppID").desired_width(80.0));
+                ui.add_space(8.0);
+                let w = ui.available_width().clamp(120.0, 320.0);
+                ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search games").desired_width(w));
+                if add {
+                    match self.add_id.trim().parse::<u32>() {
+                        Ok(id) if !self.games.iter().any(|g| g.appid == id) => {
+                            self.games.insert(0, Game { appid: id, name: String::new(), cover: None });
+                            self.fetch_missing_names();
+                            self.selected = Some(id);
+                            self.add_id.clear();
+                        }
+                        Ok(id) => self.selected = Some(id),
+                        Err(_) => self.notify("Invalid AppID", false),
+                    }
+                }
+            });
+        });
+        ui.add_space(8.0);
+        // Row 2: actions, left to right, wrapping instead of overlapping on narrow windows.
+        ui.horizontal_wrapped(|ui| {
+            let color = if self.idling.is_empty() { MUTED } else { ACCENT };
+            ui.label(RichText::new(format!("Idling {}/{MAX_IDLE}", self.idling.len())).color(color));
+            if ui.button("Idle all").clicked() {
+                self.idle_all();
+            }
+            if ui.add_enabled(!self.idling.is_empty(), egui::Button::new(RichText::new("Stop all").color(DANGER))).clicked() {
+                self.stop_all();
+            }
+            ui.separator();
+            if ui.add_enabled(self.bulk.is_none(), egui::Button::new("Unlock achievements in every game")).clicked() {
+                self.confirm_bulk = true;
+            }
+            if let Some((done, total, _, _)) = self.bulk {
+                ui.spinner();
+                ui.label(RichText::new(format!("Unlocking {done}/{total}")).color(ACCENT));
+            }
+            ui.separator();
+            ui.menu_button("Quiet mode", |ui| {
+                let mut cap = quiet::cpu_capped();
+                if ui.checkbox(&mut cap, format!("Limit CPU to {}% (slower fans)", quiet::CPU_CAP)).changed() && !quiet::set_cpu_cap(cap) {
+                    self.notify("Could not change the power plan", false);
+                }
+                if ui.button("Close other apps...").clicked() {
+                    self.close_apps = Some(quiet::open_apps().into_iter().map(|a| (a, true)).collect());
+                    ui.close();
+                }
+                if ui.button("Turn screen off").clicked() {
+                    quiet::screen_off();
+                    ui.close();
+                }
+                ui.label(RichText::new("While games idle, the PC does not go to sleep.").size(11.0).color(MUTED));
+            });
+            let mut hide = HIDE_TOASTS.load(std::sync::atomic::Ordering::Relaxed);
+            if ui.checkbox(&mut hide, "Hide achievement popups").changed() {
+                HIDE_TOASTS.store(hide, std::sync::atomic::Ordering::Relaxed);
+                let _ = if hide { std::fs::write(hide_toasts_flag(), "") } else { std::fs::remove_file(hide_toasts_flag()) };
+            }
         });
     }
 
@@ -700,6 +715,7 @@ fn style(ctx: &egui::Context) {
     v.panel_fill = PANEL;
     v.window_fill = PANEL;
     v.extreme_bg_color = BG;
+    v.text_edit_bg_color = Some(CARD);
     v.selection.bg_fill = ACCENT.linear_multiply(0.5);
     v.widgets.inactive.corner_radius = CornerRadius::same(6);
     v.widgets.hovered.corner_radius = CornerRadius::same(6);
