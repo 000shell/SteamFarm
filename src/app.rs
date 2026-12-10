@@ -1,0 +1,703 @@
+use crate::library::{self, Game};
+use crate::steam::Achievement;
+use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke, Vec2};
+use std::collections::{BTreeMap, HashMap};
+use std::io::{BufRead, BufReader, Write};
+use std::os::windows::process::CommandExt;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Instant;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+use crate::win::{self, HIDE_TOASTS};
+
+fn hide_toasts_flag() -> std::path::PathBuf {
+    crate::data_dir().join("hide_toasts")
+}
+const MAX_IDLE: usize = 32; // Steam only counts 32 games at once
+const BG: Color32 = Color32::from_rgb(13, 15, 20);
+const PANEL: Color32 = Color32::from_rgb(21, 24, 31);
+const CARD: Color32 = Color32::from_rgb(28, 32, 41);
+const ACCENT: Color32 = Color32::from_rgb(92, 214, 160);
+const MUTED: Color32 = Color32::from_rgb(130, 138, 155);
+const DANGER: Color32 = Color32::from_rgb(235, 100, 100);
+
+enum Msg {
+    Name(u32, String),
+    IdleFailed(u32, String),
+    Achievements(u32, Result<Vec<Achievement>, String>),
+    Applied(u32, Result<String, String>),
+    Cover(u32, Option<egui::ColorImage>),
+    UnlockedAll(u32, Result<String, String>),
+    Bulk { done: usize, total: usize, unlocked: u64, failed: usize },
+}
+
+struct Idle {
+    child: Child,
+    since: Instant,
+}
+
+enum AchState {
+    Loading,
+    Failed(String),
+    Ready { list: Vec<Achievement>, wanted: Vec<bool> },
+}
+
+pub struct App {
+    games: Vec<Game>,
+    names: BTreeMap<u32, String>,
+    idling: HashMap<u32, Idle>,
+    selected: Option<u32>,
+    ach: Option<(u32, AchState)>,
+    applying: bool,
+    search: String,
+    add_id: String,
+    toast: Option<(String, bool, Instant)>,
+    confirm_bulk: bool,
+    bulk: Option<(usize, usize, u64, usize)>, // done, total, unlocked, failed
+    covers: HashMap<u32, Option<egui::TextureHandle>>, // None = decoding
+    cover_tx: Sender<(u32, Option<std::path::PathBuf>)>,
+    tx: Sender<Msg>,
+    rx: Receiver<Msg>,
+    ctx: egui::Context,
+}
+
+fn child(mode: &str, appid: u32) -> std::io::Result<Child> {
+    Command::new(std::env::current_exe()?)
+        .arg(mode)
+        .env("SteamAppId", appid.to_string())
+        .env("SteamGameId", appid.to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+}
+
+/// Runs a short-lived child, feeds it `input`, returns its stdout lines or its ERR text.
+fn run_once(mode: &str, appid: u32, input: String) -> Result<Vec<String>, String> {
+    let mut c = child(mode, appid).map_err(|e| e.to_string())?;
+    let mut stdin = c.stdin.take().unwrap();
+    let _ = stdin.write_all(input.as_bytes());
+    drop(stdin);
+    let out = c.wait_with_output().map_err(|e| e.to_string())?;
+    let lines: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().map(String::from).collect();
+    match lines.iter().find_map(|l| l.strip_prefix("ERR\t")) {
+        Some(e) => Err(e.to_string()),
+        None => Ok(lines),
+    }
+}
+
+fn fmt_dur(secs: u64) -> String {
+    format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
+}
+
+fn fmt_date(unix: u32) -> String {
+    // Civil date from days since 1970 (Howard Hinnant's algorithm), UTC.
+    let z = unix as i64 / 86400 + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + (m <= 2) as i64;
+    format!("{d:02}/{m:02}/{y}")
+}
+
+pub fn run() {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_inner_size([1180.0, 760.0]).with_min_inner_size([820.0, 520.0]).with_title("SteamFarm"),
+        ..Default::default()
+    };
+    let _ = eframe::run_native("SteamFarm", options, Box::new(|cc| Ok(Box::new(App::new(cc)))));
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext) -> App {
+        style(&cc.egui_ctx);
+        HIDE_TOASTS.store(hide_toasts_flag().exists(), std::sync::atomic::Ordering::Relaxed);
+        win::start_toast_hider();
+        let (tx, rx) = channel();
+        let names = library::load_names();
+        let games = library::scan(&names);
+        let cover_tx = cover_worker(tx.clone(), cc.egui_ctx.clone());
+        let app = App {
+            games,
+            names,
+            idling: HashMap::new(),
+            selected: None,
+            ach: None,
+            applying: false,
+            search: String::new(),
+            add_id: String::new(),
+            toast: None,
+            confirm_bulk: false,
+            bulk: None,
+            covers: HashMap::new(),
+            cover_tx,
+            tx,
+            rx,
+            ctx: cc.egui_ctx.clone(),
+        };
+        app.fetch_missing_names();
+        app
+    }
+
+    fn fetch_missing_names(&self) {
+        let missing: Vec<u32> = self.games.iter().filter(|g| g.name.is_empty()).map(|g| g.appid).collect();
+        if missing.is_empty() {
+            return;
+        }
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            for chunk in missing.chunks(50) {
+                for (id, n) in library::fetch_names(chunk) {
+                    let _ = tx.send(Msg::Name(id, n));
+                }
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn notify(&mut self, text: impl Into<String>, ok: bool) {
+        self.toast = Some((text.into(), ok, Instant::now()));
+    }
+
+    fn start_idle(&mut self, appid: u32) {
+        if self.idling.contains_key(&appid) {
+            return;
+        }
+        if self.idling.len() >= MAX_IDLE {
+            return self.notify(format!("Steam counts at most {MAX_IDLE} games at once"), false);
+        }
+        match child("--idle", appid) {
+            Ok(mut c) => {
+                let out = c.stdout.take().unwrap();
+                let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+                std::thread::spawn(move || {
+                    let mut line = String::new();
+                    let _ = BufReader::new(out).read_line(&mut line);
+                    if !line.starts_with("OK") {
+                        let e = line.strip_prefix("ERR\t").unwrap_or("process exited").trim().to_string();
+                        let _ = tx.send(Msg::IdleFailed(appid, e));
+                        ctx.request_repaint();
+                    }
+                });
+                self.idling.insert(appid, Idle { child: c, since: Instant::now() });
+            }
+            Err(e) => self.notify(format!("Could not start: {e}"), false),
+        }
+    }
+
+    fn stop_idle(&mut self, appid: u32) {
+        if let Some(mut i) = self.idling.remove(&appid) {
+            drop(i.child.stdin.take()); // child exits on stdin EOF
+            let _ = i.child.kill();
+            let _ = i.child.wait();
+        }
+    }
+
+    fn load_achievements(&mut self, appid: u32) {
+        self.ach = Some((appid, AchState::Loading));
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let r = run_once("--ach-list", appid, String::new()).map(|l| l.iter().filter_map(|l| Achievement::from_line(l)).collect());
+            let _ = tx.send(Msg::Achievements(appid, r));
+            ctx.request_repaint();
+        });
+    }
+
+    fn apply(&mut self) {
+        let Some((appid, AchState::Ready { list, wanted })) = &self.ach else { return };
+        let input: String = list
+            .iter()
+            .zip(wanted)
+            .filter(|(a, w)| a.unlocked != **w)
+            .map(|(a, w)| format!("{} {}\n", *w as u8, a.api))
+            .collect();
+        if input.is_empty() {
+            return self.notify("Nothing to change", true);
+        }
+        self.applying = true;
+        win::expect_toasts();
+        let (appid, tx, ctx) = (*appid, self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let r = run_once("--ach-apply", appid, input).map(|l| l.iter().find_map(|l| l.strip_prefix("OK\t")).unwrap_or("0").to_string());
+            let _ = tx.send(Msg::Applied(appid, r));
+            ctx.request_repaint();
+        });
+    }
+
+    fn handle_messages(&mut self) {
+        while let Ok(m) = self.rx.try_recv() {
+            match m {
+                Msg::Cover(id, img) => {
+                    if let Some(i) = img {
+                        let tex = self.ctx.load_texture(format!("cover{id}"), i, egui::TextureOptions::LINEAR);
+                        self.covers.insert(id, Some(tex));
+                    }
+                }
+                Msg::Name(id, n) => {
+                    self.names.insert(id, n.clone());
+                    library::save_names(&self.names);
+                    if n.starts_with('\u{0}') {
+                        if self.selected != Some(id) {
+                            self.games.retain(|g| g.appid != id);
+                        }
+                    } else if let Some(g) = self.games.iter_mut().find(|g| g.appid == id) {
+                        g.name = n;
+                    }
+                    self.games.sort_by_key(|g| (g.name.is_empty(), g.name.to_lowercase()));
+                }
+                Msg::IdleFailed(id, e) => {
+                    self.stop_idle(id);
+                    self.notify(format!("{id}: {e}"), false);
+                }
+                Msg::Achievements(id, r) => {
+                    if self.ach.as_ref().is_some_and(|(a, _)| *a == id) {
+                        self.ach = Some((
+                            id,
+                            match r {
+                                Ok(list) => AchState::Ready { wanted: list.iter().map(|a| a.unlocked).collect(), list },
+                                Err(e) => AchState::Failed(e),
+                            },
+                        ));
+                    }
+                }
+                Msg::UnlockedAll(id, r) => {
+                    self.applying = false;
+                    match r {
+                        Ok(n) => self.notify(format!("{n} achievement(s) unlocked"), true),
+                        Err(e) => self.notify(e, false),
+                    }
+                    if self.selected == Some(id) {
+                        self.load_achievements(id);
+                    }
+                }
+                Msg::Bulk { done, total, unlocked, failed } => {
+                    if done == total {
+                        self.bulk = None;
+                        self.notify(format!("{unlocked} achievement(s) unlocked across {total} games ({failed} without achievements or failed)"), true);
+                        if let Some(id) = self.selected {
+                            self.load_achievements(id);
+                        }
+                    } else {
+                        self.bulk = Some((done, total, unlocked, failed));
+                    }
+                }
+                Msg::Applied(id, r) => {
+                    self.applying = false;
+                    match r {
+                        Ok(n) => self.notify(format!("{n} achievement(s) changed"), true),
+                        Err(e) => self.notify(e, false),
+                    }
+                    self.load_achievements(id);
+                }
+            }
+        }
+    }
+
+    fn name_of(&self, appid: u32) -> String {
+        self.games.iter().find(|g| g.appid == appid).map(|g| g.name.clone()).filter(|n| !n.is_empty()).unwrap_or(format!("App {appid}"))
+    }
+
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("SteamFarm").size(20.0).strong().color(ACCENT));
+            ui.label(RichText::new("by mzeera  |  Discord: 8gwg").size(11.0).color(MUTED));
+            ui.add_space(12.0);
+            ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search games").desired_width(240.0));
+            ui.add(egui::TextEdit::singleline(&mut self.add_id).hint_text("AppID").desired_width(80.0));
+            if ui.button("Add").clicked() {
+                match self.add_id.trim().parse::<u32>() {
+                    Ok(id) if !self.games.iter().any(|g| g.appid == id) => {
+                        self.games.insert(0, Game { appid: id, name: String::new(), cover: None });
+                        self.fetch_missing_names();
+                        self.selected = Some(id);
+                        self.add_id.clear();
+                    }
+                    Ok(id) => self.selected = Some(id),
+                    Err(_) => self.notify("Invalid AppID", false),
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let mut hide = HIDE_TOASTS.load(std::sync::atomic::Ordering::Relaxed);
+                if ui.checkbox(&mut hide, "Hide achievement popups").changed() {
+                    HIDE_TOASTS.store(hide, std::sync::atomic::Ordering::Relaxed);
+                    let _ = if hide { std::fs::write(hide_toasts_flag(), "") } else { std::fs::remove_file(hide_toasts_flag()) };
+                }
+                ui.separator();
+                let busy = self.bulk.is_some();
+                if ui.add_enabled(!busy, egui::Button::new("Unlock all achievements in every game")).clicked() {
+                    self.confirm_bulk = true;
+                }
+                if let Some((done, total, _, _)) = self.bulk {
+                    ui.spinner();
+                    ui.label(RichText::new(format!("Unlocking {done}/{total}")).color(ACCENT));
+                }
+                ui.separator();
+                if !self.idling.is_empty() && ui.add(egui::Button::new(RichText::new("Stop all").color(DANGER))).clicked() {
+                    self.stop_all();
+                }
+                if ui.button("Idle all").clicked() {
+                    self.idle_all();
+                }
+                let color = if self.idling.is_empty() { MUTED } else { ACCENT };
+                ui.label(RichText::new(format!("Idling {}/{MAX_IDLE}", self.idling.len())).color(color));
+            });
+        });
+    }
+
+    fn grid(&mut self, ui: &mut egui::Ui) {
+        let q = self.search.to_lowercase();
+        let shown: Vec<Game> = self
+            .games
+            .iter()
+            .filter(|g| q.is_empty() || g.name.to_lowercase().contains(&q) || g.appid.to_string().contains(&q))
+            .cloned()
+            .collect();
+        let card = Vec2::new(132.0, 236.0);
+        let cols = ((ui.available_width() + 12.0) / (card.x + 12.0)).floor().max(1.0) as usize;
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            for row in shown.chunks(cols) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    for g in row {
+                        self.card(ui, g, card);
+                    }
+                });
+                ui.add_space(12.0);
+            }
+            if shown.is_empty() {
+                ui.label(RichText::new("No games found. Add one by AppID.").color(MUTED));
+            }
+        });
+    }
+
+    fn card(&mut self, ui: &mut egui::Ui, g: &Game, size: Vec2) {
+        let idle = self.idling.get(&g.appid).map(|i| i.since.elapsed().as_secs());
+        let selected = self.selected == Some(g.appid);
+        let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+        let painter = ui.painter_at(rect);
+        let hovered = resp.hovered();
+        let border = if selected { ACCENT } else if hovered { MUTED } else { Color32::TRANSPARENT };
+        painter.rect_filled(rect, CornerRadius::same(10), CARD);
+        let cover = egui::Rect::from_min_size(rect.min, Vec2::new(size.x, size.x * 1.5));
+        if !self.covers.contains_key(&g.appid) {
+            self.covers.insert(g.appid, None);
+            let _ = self.cover_tx.send((g.appid, g.cover.clone()));
+        }
+        match self.covers.get(&g.appid) {
+            Some(Some(tex)) => {
+                egui::Image::from_texture(tex)
+                    .corner_radius(CornerRadius { nw: 10, ne: 10, sw: 0, se: 0 })
+                    .paint_at(ui, cover);
+            }
+            _ => {
+                painter.rect_filled(cover, CornerRadius { nw: 10, ne: 10, sw: 0, se: 0 }, PANEL);
+                painter.text(cover.center(), egui::Align2::CENTER_CENTER, g.appid.to_string(), egui::FontId::monospace(13.0), MUTED);
+            }
+        }
+        if let Some(secs) = idle {
+            let badge = egui::Rect::from_min_size(cover.min + Vec2::new(6.0, 6.0), Vec2::new(78.0, 20.0));
+            painter.rect_filled(badge, CornerRadius::same(6), ACCENT);
+            painter.text(badge.center(), egui::Align2::CENTER_CENTER, fmt_dur(secs), egui::FontId::monospace(12.0), BG);
+        }
+        let name = if g.name.is_empty() { format!("App {}", g.appid) } else { g.name.clone() };
+        let text_rect = egui::Rect::from_min_max(egui::pos2(rect.min.x + 8.0, cover.max.y + 6.0), rect.max - Vec2::new(8.0, 4.0));
+        let galley = painter.layout(name, egui::FontId::proportional(13.0), Color32::from_gray(225), text_rect.width());
+        painter.with_clip_rect(text_rect).galley(text_rect.min, galley, Color32::WHITE);
+        painter.rect_stroke(rect, CornerRadius::same(10), Stroke::new(2.0, border), egui::StrokeKind::Inside);
+        if resp.clicked() {
+            self.selected = Some(g.appid);
+            if !self.ach.as_ref().is_some_and(|(a, _)| *a == g.appid) {
+                self.load_achievements(g.appid);
+            }
+        }
+        if resp.double_clicked() {
+            if idle.is_some() { self.stop_idle(g.appid) } else { self.start_idle(g.appid) }
+        }
+    }
+
+    fn details(&mut self, ui: &mut egui::Ui, appid: u32) {
+        ui.add_space(8.0);
+        ui.label(RichText::new(self.name_of(appid)).size(22.0).strong());
+        ui.label(RichText::new(format!("AppID {appid}")).color(MUTED));
+        ui.add_space(10.0);
+
+        let idle = self.idling.get(&appid).map(|i| i.since.elapsed().as_secs());
+        let (label, fill) = match idle {
+            Some(s) => (format!("Stop idling   {}", fmt_dur(s)), DANGER),
+            None => ("Idle this game".to_string(), ACCENT),
+        };
+        let btn = egui::Button::new(RichText::new(label).size(16.0).color(BG).strong()).fill(fill).corner_radius(8);
+        if ui.add_sized([ui.available_width(), 40.0], btn).clicked() {
+            if idle.is_some() { self.stop_idle(appid) } else { self.start_idle(appid) }
+        }
+        ui.add_space(14.0);
+        ui.separator();
+
+        let mut reload = false;
+        let mut apply = false;
+        let mut unlock_all = false;
+        let applying = self.applying;
+        match self.ach.as_mut().filter(|(a, _)| *a == appid).map(|(_, s)| s) {
+            None => {
+                if ui.button("Load achievements").clicked() {
+                    reload = true;
+                }
+            }
+            Some(AchState::Loading) => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Loading achievements...");
+                });
+            }
+            Some(AchState::Failed(e)) => {
+                ui.label(RichText::new(format!("Error: {e}")).color(DANGER));
+                reload = ui.button("Retry").clicked();
+            }
+            Some(AchState::Ready { list, wanted }) if list.is_empty() => {
+                ui.label(RichText::new("This game has no achievements.").color(MUTED));
+                let _ = wanted;
+            }
+            Some(AchState::Ready { list, wanted }) => {
+                let done = list.iter().filter(|a| a.unlocked).count();
+                let locked_protected = list.iter().filter(|a| a.protected && !a.unlocked).count();
+                let unlockable = list.len() - done - locked_protected;
+                let pending = list.iter().zip(wanted.iter()).filter(|(a, w)| a.unlocked != **w).count();
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Achievements").size(16.0).strong());
+                    ui.label(RichText::new(format!("{done}/{}", list.len())).color(ACCENT));
+                });
+                ui.add(egui::ProgressBar::new(done as f32 / list.len() as f32).fill(ACCENT).desired_height(6.0));
+                ui.add_space(6.0);
+                if locked_protected > 0 {
+                    ui.label(
+                        RichText::new(format!("{locked_protected} locked achievement(s) are protected: Steam only lets the game itself unlock them."))
+                            .size(12.0)
+                            .color(DANGER),
+                    );
+                    ui.add_space(4.0);
+                }
+                if unlockable > 0 {
+                    let b = egui::Button::new(RichText::new(format!("Unlock all {unlockable} remaining")).color(BG).strong()).fill(ACCENT).corner_radius(6);
+                    if ui.add_enabled_ui(!applying, |ui| ui.add_sized([ui.available_width(), 30.0], b)).inner.clicked() {
+                        unlock_all = true;
+                    }
+                    ui.add_space(4.0);
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Check all").clicked() {
+                        wanted.iter_mut().zip(list.iter()).filter(|(_, a)| !a.protected).for_each(|(w, _)| *w = true);
+                    }
+                    if ui.button("Uncheck all").clicked() {
+                        wanted.iter_mut().zip(list.iter()).filter(|(_, a)| !a.protected).for_each(|(w, _)| *w = false);
+                    }
+                    if ui.button("Reset").clicked() {
+                        wanted.iter_mut().zip(list.iter()).for_each(|(w, a)| *w = a.unlocked);
+                    }
+                });
+                let text = if applying { "Applying...".to_string() } else { format!("Apply {pending} change(s)") };
+                let fill = if pending > 0 { ACCENT } else { CARD };
+                let b = egui::Button::new(RichText::new(text).color(if pending > 0 { BG } else { MUTED }).strong()).fill(fill).corner_radius(6);
+                if ui.add_enabled_ui(pending > 0 && !applying, |ui| ui.add_sized([ui.available_width(), 30.0], b)).inner.clicked() {
+                    apply = true;
+                }
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                    for (a, w) in list.iter().zip(wanted.iter_mut()) {
+                        let changed = a.unlocked != *w;
+                        let frame = egui::Frame::new()
+                            .fill(if changed { Color32::from_rgb(30, 48, 42) } else { CARD })
+                            .corner_radius(6)
+                            .inner_margin(8);
+                        frame.show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.add_enabled(!a.protected, egui::Checkbox::without_text(w));
+                                ui.vertical(|ui| {
+                                    let title = if a.title.is_empty() { &a.api } else { &a.title };
+                                    let hidden = if a.hidden { "  (hidden)" } else { "" };
+                                    ui.label(RichText::new(format!("{title}{hidden}")).strong().color(if *w { Color32::WHITE } else { MUTED }));
+                                    if !a.desc.is_empty() {
+                                        ui.label(RichText::new(&a.desc).size(12.0).color(MUTED));
+                                    }
+                                    if a.protected {
+                                        ui.label(RichText::new("Protected").size(11.0).color(DANGER));
+                                    }
+                                    if a.unlocked && a.time > 0 {
+                                        ui.label(RichText::new(format!("Unlocked {}", fmt_date(a.time))).size(11.0).color(ACCENT));
+                                    }
+                                });
+                            });
+                        });
+                        ui.add_space(4.0);
+                    }
+                });
+            }
+        }
+        if reload {
+            self.load_achievements(appid);
+        }
+        if apply {
+            self.apply();
+        }
+        if unlock_all {
+            self.unlock_all(appid);
+        }
+    }
+
+    fn stop_all(&mut self) {
+        let ids: Vec<u32> = self.idling.keys().copied().collect();
+        ids.into_iter().for_each(|id| self.stop_idle(id));
+    }
+
+    fn idle_all(&mut self) {
+        let ids: Vec<u32> = self.games.iter().map(|g| g.appid).filter(|id| !self.idling.contains_key(id)).collect();
+        let room = MAX_IDLE - self.idling.len();
+        ids.iter().take(room).for_each(|&id| self.start_idle(id));
+        if ids.len() > room {
+            self.notify(format!("Steam counts at most {MAX_IDLE} games at once; idling the first {MAX_IDLE}"), true);
+        }
+    }
+
+    fn unlock_all(&mut self, appid: u32) {
+        self.applying = true;
+        win::expect_toasts();
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let r = run_once("--ach-unlock-all", appid, String::new()).map(|l| l.iter().find_map(|l| l.strip_prefix("OK\t")).unwrap_or("0").to_string());
+            let _ = tx.send(Msg::UnlockedAll(appid, r));
+            ctx.request_repaint();
+        });
+    }
+
+    /// One game at a time: each needs its own Steam process, and running them in
+    /// parallel would show dozens of games as "playing" for no gain.
+    fn unlock_everything(&mut self) {
+        let ids: Vec<u32> = self.games.iter().map(|g| g.appid).collect();
+        let total = ids.len();
+        self.bulk = Some((0, total, 0, 0));
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let (mut unlocked, mut failed) = (0u64, 0usize);
+            for (i, id) in ids.into_iter().enumerate() {
+                win::expect_toasts();
+                match run_once("--ach-unlock-all", id, String::new()) {
+                    Ok(l) => unlocked += l.iter().find_map(|l| l.strip_prefix("OK\t")?.parse::<u64>().ok()).unwrap_or(0),
+                    Err(_) => failed += 1,
+                }
+                let _ = tx.send(Msg::Bulk { done: i + 1, total, unlocked, failed });
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn confirm_dialog(&mut self, ctx: &egui::Context) {
+        let resp = egui::Modal::new(egui::Id::unique("confirm_bulk")).show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.label(RichText::new("Unlock every achievement?").size(18.0).strong());
+            ui.add_space(6.0);
+            ui.label(format!(
+                "This unlocks all achievements in all {} games in the list. Unlocks show on your public profile, and achievement sites can flag mass unlocks. You can relock them per game later, but the original unlock dates are kept only for achievements you already had.",
+                self.games.len()
+            ));
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let go = ui.add(egui::Button::new(RichText::new("Unlock everything").color(BG).strong()).fill(DANGER)).clicked();
+                let cancel = ui.button("Cancel").clicked();
+                (go, cancel)
+            })
+            .inner
+        });
+        let (go, cancel) = resp.inner;
+        if go {
+            self.confirm_bulk = false;
+            self.unlock_everything();
+        } else if cancel || resp.should_close() {
+            self.confirm_bulk = false;
+        }
+    }
+}
+
+/// Decodes covers off the UI thread, shrunk to card size so 100+ games stay light on memory.
+fn cover_worker(tx: Sender<Msg>, ctx: egui::Context) -> Sender<(u32, Option<std::path::PathBuf>)> {
+    let (req_tx, req_rx) = channel::<(u32, Option<std::path::PathBuf>)>();
+    std::thread::spawn(move || {
+        for (id, local) in req_rx {
+            let decoded = local.and_then(|p| image::open(p).ok());
+            let img = decoded.or_else(|| library::download_cover(id).and_then(|p| image::open(p).ok())).map(|i| {
+                let rgba = i.resize_to_fill(264, 396, image::imageops::FilterType::Triangle).to_rgba8();
+                egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], &rgba)
+            });
+            let _ = tx.send(Msg::Cover(id, img));
+            ctx.request_repaint();
+        }
+    });
+    req_tx
+}
+
+fn style(ctx: &egui::Context) {
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = PANEL;
+    v.window_fill = PANEL;
+    v.extreme_bg_color = BG;
+    v.selection.bg_fill = ACCENT.linear_multiply(0.5);
+    v.widgets.inactive.corner_radius = CornerRadius::same(6);
+    v.widgets.hovered.corner_radius = CornerRadius::same(6);
+    v.widgets.active.corner_radius = CornerRadius::same(6);
+    v.widgets.inactive.weak_bg_fill = CARD;
+    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(40, 46, 58);
+    ctx.set_visuals(v);
+    ctx.all_styles_mut(|s| {
+        s.spacing.button_padding = Vec2::new(10.0, 5.0);
+        s.spacing.item_spacing = Vec2::new(8.0, 6.0);
+    });
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = &ui.ctx().clone();
+        self.handle_messages();
+        if !self.idling.is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        }
+        egui::Panel::top("top").frame(egui::Frame::new().fill(BG).inner_margin(12)).show(ui, |ui| self.top_bar(ui));
+        if let Some(id) = self.selected {
+            egui::Panel::right("details")
+                .exact_size(380.0)
+                .frame(egui::Frame::new().fill(PANEL).inner_margin(14))
+                .show(ui, |ui| self.details(ui, id));
+        }
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(14)).show(ui, |ui| self.grid(ui));
+        if self.confirm_bulk {
+            self.confirm_dialog(ctx);
+        }
+
+        if let Some((text, ok, at)) = &self.toast {
+            if at.elapsed().as_secs() < 4 {
+                egui::Area::new(egui::Id::unique("toast")).anchor(egui::Align2::CENTER_BOTTOM, [0.0, -24.0]).show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(if *ok { ACCENT } else { DANGER })
+                        .corner_radius(8)
+                        .inner_margin(egui::Margin::symmetric(16, 10))
+                        .show(ui, |ui| ui.label(RichText::new(text).color(BG).strong()));
+                });
+                ctx.request_repaint_after(std::time::Duration::from_millis(500));
+            } else {
+                self.toast = None;
+            }
+        }
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        win::restore_audio_now();
+        let ids: Vec<u32> = self.idling.keys().copied().collect();
+        ids.into_iter().for_each(|id| self.stop_idle(id));
+    }
+}
