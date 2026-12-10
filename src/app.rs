@@ -9,6 +9,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Instant;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+use crate::quiet;
 use crate::win::{self, HIDE_TOASTS};
 
 fn hide_toasts_flag() -> std::path::PathBuf {
@@ -54,6 +55,8 @@ pub struct App {
     add_id: String,
     toast: Option<(String, bool, Instant)>,
     confirm_bulk: bool,
+    close_apps: Option<Vec<(quiet::OpenApp, bool)>>,
+    awake: bool,
     bulk: Option<(usize, usize, u64, usize)>, // done, total, unlocked, failed
     covers: HashMap<u32, Option<egui::TextureHandle>>, // None = decoding
     cover_tx: Sender<(u32, Option<std::path::PathBuf>)>,
@@ -119,6 +122,7 @@ impl App {
         style(&cc.egui_ctx);
         HIDE_TOASTS.store(hide_toasts_flag().exists(), std::sync::atomic::Ordering::Relaxed);
         win::start_toast_hider();
+        quiet::set_cpu_cap(false); // undo a cap left by a crash
         let (tx, rx) = channel();
         let names = library::load_names();
         let games = library::scan(&names);
@@ -134,6 +138,8 @@ impl App {
             add_id: String::new(),
             toast: None,
             confirm_bulk: false,
+            close_apps: None,
+            awake: false,
             bulk: None,
             covers: HashMap::new(),
             cover_tx,
@@ -328,6 +334,21 @@ impl App {
                     HIDE_TOASTS.store(hide, std::sync::atomic::Ordering::Relaxed);
                     let _ = if hide { std::fs::write(hide_toasts_flag(), "") } else { std::fs::remove_file(hide_toasts_flag()) };
                 }
+                ui.menu_button("Quiet mode", |ui| {
+                    let mut cap = quiet::cpu_capped();
+                    if ui.checkbox(&mut cap, format!("Limit CPU to {}% (slower fans)", quiet::CPU_CAP)).changed() && !quiet::set_cpu_cap(cap) {
+                        self.notify("Could not change the power plan", false);
+                    }
+                    if ui.button("Close other apps...").clicked() {
+                        self.close_apps = Some(quiet::open_apps().into_iter().map(|a| (a, true)).collect());
+                        ui.close();
+                    }
+                    if ui.button("Turn screen off").clicked() {
+                        quiet::screen_off();
+                        ui.close();
+                    }
+                    ui.label(RichText::new("While games idle, the PC does not go to sleep.").size(11.0).color(MUTED));
+                });
                 ui.separator();
                 let busy = self.bulk.is_some();
                 if ui.add_enabled(!busy, egui::Button::new("Unlock all achievements in every game")).clicked() {
@@ -621,6 +642,40 @@ impl App {
             self.confirm_bulk = false;
         }
     }
+
+    fn close_apps_dialog(&mut self, ctx: &egui::Context) {
+        let Some(apps) = self.close_apps.as_mut() else { return };
+        let resp = egui::Modal::new(egui::Id::unique("close_apps")).show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.label(RichText::new("Close other apps").size(18.0).strong());
+            ui.add_space(4.0);
+            ui.label(RichText::new("Each app closes as if you clicked X, so it can still ask to save. Steam keeps running.").color(MUTED));
+            ui.add_space(8.0);
+            if apps.is_empty() {
+                ui.label("No other apps are open.");
+            }
+            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                for (a, on) in apps.iter_mut() {
+                    ui.checkbox(on, format!("{}  -  {}", a.exe.trim_end_matches(".exe"), a.title));
+                }
+            });
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let n = apps.iter().filter(|(_, on)| *on).count();
+                let go = ui.add_enabled(n > 0, egui::Button::new(RichText::new(format!("Close {n} app(s)")).color(BG).strong()).fill(DANGER)).clicked();
+                (go, ui.button("Cancel").clicked())
+            })
+            .inner
+        });
+        let (go, cancel) = resp.inner;
+        if go {
+            let wins: Vec<isize> = apps.iter().filter(|(_, on)| *on).flat_map(|(a, _)| a.windows.clone()).collect();
+            quiet::close(&wins);
+            self.close_apps = None;
+        } else if cancel || resp.should_close() {
+            self.close_apps = None;
+        }
+    }
 }
 
 /// Decodes covers off the UI thread, shrunk to card size so 100+ games stay light on memory.
@@ -676,6 +731,11 @@ impl eframe::App for App {
         if self.confirm_bulk {
             self.confirm_dialog(ctx);
         }
+        self.close_apps_dialog(ctx);
+        if self.awake != !self.idling.is_empty() {
+            self.awake = !self.idling.is_empty();
+            quiet::keep_awake(self.awake);
+        }
 
         if let Some((text, ok, at)) = &self.toast {
             if at.elapsed().as_secs() < 4 {
@@ -697,6 +757,7 @@ impl eframe::App for App {
 impl Drop for App {
     fn drop(&mut self) {
         win::restore_audio_now();
+        quiet::set_cpu_cap(false);
         let ids: Vec<u32> = self.idling.keys().copied().collect();
         ids.into_iter().for_each(|id| self.stop_idle(id));
     }

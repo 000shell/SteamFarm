@@ -36,6 +36,15 @@ The time is recorded by Steam itself, the same way as real play. For example, 4 
 
 With this option on, SteamFarm hides the "achievement unlocked" notification and mutes Steam's sound while it unlocks achievements. Everything goes back to normal about 8 seconds after the last notification. Other Steam notifications that arrive in that short window are hidden too.
 
+### Quiet mode
+
+For farming overnight with less fan noise:
+
+- **Limit CPU to 40%**: lowers the "maximum processor state" of your current power plan, which stops turbo boost and keeps the CPU cool. Your old value comes back when you turn it off or close SteamFarm.
+- **Close other apps**: lists your open apps (Steam excluded) and closes the ones you pick, as if you clicked X. Apps can still ask to save.
+- **Turn screen off**: turns the monitor off. Move the mouse to wake it up.
+- While any game idles, SteamFarm stops Windows from going to sleep, because sleep would stop the hours from counting.
+
 ## How it works
 
 - The library comes from your local Steam files (installed games plus Steam's library cache). Game names come from the Steam store.

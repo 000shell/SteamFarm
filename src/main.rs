@@ -2,6 +2,7 @@
 
 mod app;
 mod library;
+mod quiet;
 mod steam;
 mod win;
 
