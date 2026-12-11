@@ -34,9 +34,16 @@ enum Msg {
 }
 
 struct Idle {
-    child: Child,
+    child: Option<Child>,         // None while Steam has stopped it (paused)
     since: Instant,
+    paused: Option<Instant>,      // when the idle stopped without us
+    game_seen: Option<Instant>,   // last time the real game was running
+    game_dir: Option<String>,     // install folder, to spot the real game
+    resumed: bool,
 }
+
+const RESUME_AFTER: u64 = 20;
+const GAME_GONE_FOR: u64 = 10;
 
 enum AchState {
     Loading,
@@ -57,6 +64,7 @@ pub struct App {
     confirm_bulk: bool,
     close_apps: Option<Vec<(quiet::OpenApp, bool)>>,
     awake: bool,
+    last_watch: Instant,
     bulk: Option<(usize, usize, u64, usize)>, // done, total, unlocked, failed
     covers: HashMap<u32, Option<egui::TextureHandle>>, // None = decoding
     cover_tx: Sender<(u32, Option<std::path::PathBuf>)>,
@@ -140,6 +148,7 @@ impl App {
             confirm_bulk: false,
             close_apps: None,
             awake: false,
+            last_watch: Instant::now(),
             bulk: None,
             covers: HashMap::new(),
             cover_tx,
@@ -178,30 +187,83 @@ impl App {
         if self.idling.len() >= MAX_IDLE {
             return self.notify(format!("Steam counts at most {MAX_IDLE} games at once"), false);
         }
-        match child("--idle", appid) {
-            Ok(mut c) => {
-                let out = c.stdout.take().unwrap();
-                let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
-                std::thread::spawn(move || {
-                    let mut line = String::new();
-                    let _ = BufReader::new(out).read_line(&mut line);
-                    if !line.starts_with("OK") {
-                        let e = line.strip_prefix("ERR\t").unwrap_or("process exited").trim().to_string();
-                        let _ = tx.send(Msg::IdleFailed(appid, e));
-                        ctx.request_repaint();
-                    }
-                });
-                self.idling.insert(appid, Idle { child: c, since: Instant::now() });
+        match self.spawn_idle(appid) {
+            Ok(c) => {
+                let game_dir = library::install_dir(appid).map(|p| p.to_string_lossy().to_lowercase().replace('/', "\\") + "\\");
+                self.idling.insert(appid, Idle { child: Some(c), since: Instant::now(), paused: None, game_seen: None, game_dir, resumed: false });
             }
             Err(e) => self.notify(format!("Could not start: {e}"), false),
         }
     }
 
+    fn spawn_idle(&self, appid: u32) -> std::io::Result<Child> {
+        let mut c = child("--idle", appid)?;
+        let out = c.stdout.take().unwrap();
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            let _ = BufReader::new(out).read_line(&mut line);
+            if !line.starts_with("OK") {
+                let e = line.strip_prefix("ERR\t").unwrap_or("process exited").trim().to_string();
+                let _ = tx.send(Msg::IdleFailed(appid, e));
+                ctx.request_repaint();
+            }
+        });
+        Ok(c)
+    }
+
     fn stop_idle(&mut self, appid: u32) {
         if let Some(mut i) = self.idling.remove(&appid) {
-            drop(i.child.stdin.take()); // child exits on stdin EOF
-            let _ = i.child.kill();
-            let _ = i.child.wait();
+            if let Some(mut c) = i.child.take() {
+                drop(c.stdin.take()); // child exits on stdin EOF
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+
+    /// Steam stops an idle when you press Stop or launch the real game. Notice that,
+    /// wait until the game is closed, then idle again.
+    fn watch_idles(&mut self) {
+        if self.last_watch.elapsed().as_secs() < 2 || self.idling.is_empty() {
+            return;
+        }
+        self.last_watch = Instant::now();
+        let mut procs: Option<Vec<String>> = None;
+        let mut resume = Vec::new();
+        for (&appid, i) in self.idling.iter_mut() {
+            if let Some(c) = i.child.as_mut() {
+                if matches!(c.try_wait(), Ok(Some(_))) {
+                    i.child = None;
+                    i.paused = Some(Instant::now());
+                }
+                continue;
+            }
+            let Some(paused) = i.paused else { continue };
+            if let Some(dir) = &i.game_dir {
+                if procs.get_or_insert_with(win::process_paths).iter().any(|p| p.starts_with(dir.as_str())) {
+                    i.game_seen = Some(Instant::now());
+                    continue;
+                }
+            }
+            // Give the game time to start after Stop, and Steam time to see it closed.
+            if paused.elapsed().as_secs() >= RESUME_AFTER && i.game_seen.is_none_or(|t| t.elapsed().as_secs() >= GAME_GONE_FOR) {
+                resume.push(appid);
+            }
+        }
+        for appid in resume {
+            match self.spawn_idle(appid) {
+                Ok(c) => {
+                    if let Some(i) = self.idling.get_mut(&appid) {
+                        *i = Idle { child: Some(c), since: Instant::now(), paused: None, game_seen: None, game_dir: i.game_dir.take(), resumed: true };
+                    }
+                }
+                Err(_) => {
+                    if let Some(i) = self.idling.get_mut(&appid) {
+                        i.paused = Some(Instant::now()); // try again later
+                    }
+                }
+            }
         }
     }
 
@@ -257,10 +319,20 @@ impl App {
                     }
                     self.games.sort_by_key(|g| (g.name.is_empty(), g.name.to_lowercase()));
                 }
-                Msg::IdleFailed(id, e) => {
-                    self.stop_idle(id);
-                    self.notify(format!("{id}: {e}"), false);
-                }
+                Msg::IdleFailed(id, e) => match self.idling.get_mut(&id).filter(|i| i.resumed) {
+                    // An automatic restart failed (Steam busy or offline): stay paused and retry.
+                    Some(i) => {
+                        if let Some(mut c) = i.child.take() {
+                            let _ = c.kill();
+                            let _ = c.wait();
+                        }
+                        i.paused = Some(Instant::now());
+                    }
+                    None => {
+                        self.stop_idle(id);
+                        self.notify(format!("{id}: {e}"), false);
+                    }
+                },
                 Msg::Achievements(id, r) => {
                     if self.ach.as_ref().is_some_and(|(a, _)| *a == id) {
                         self.ach = Some((
@@ -414,6 +486,7 @@ impl App {
 
     fn card(&mut self, ui: &mut egui::Ui, g: &Game, size: Vec2) {
         let idle = self.idling.get(&g.appid).map(|i| i.since.elapsed().as_secs());
+        let paused = self.idling.get(&g.appid).is_some_and(|i| i.child.is_none());
         let selected = self.selected == Some(g.appid);
         let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
         let painter = ui.painter_at(rect);
@@ -438,8 +511,9 @@ impl App {
         }
         if let Some(secs) = idle {
             let badge = egui::Rect::from_min_size(cover.min + Vec2::new(6.0, 6.0), Vec2::new(78.0, 20.0));
-            painter.rect_filled(badge, CornerRadius::same(6), ACCENT);
-            painter.text(badge.center(), egui::Align2::CENTER_CENTER, fmt_dur(secs), egui::FontId::monospace(12.0), BG);
+            let (fill, text) = if paused { (MUTED, "PAUSED".to_string()) } else { (ACCENT, fmt_dur(secs)) };
+            painter.rect_filled(badge, CornerRadius::same(6), fill);
+            painter.text(badge.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::monospace(12.0), BG);
         }
         let name = if g.name.is_empty() { format!("App {}", g.appid) } else { g.name.clone() };
         let text_rect = egui::Rect::from_min_max(egui::pos2(rect.min.x + 8.0, cover.max.y + 6.0), rect.max - Vec2::new(8.0, 4.0));
@@ -464,13 +538,18 @@ impl App {
         ui.add_space(10.0);
 
         let idle = self.idling.get(&appid).map(|i| i.since.elapsed().as_secs());
+        let paused = self.idling.get(&appid).is_some_and(|i| i.child.is_none());
         let (label, fill) = match idle {
+            Some(_) if paused => ("Stop idling   (paused)".to_string(), DANGER),
             Some(s) => (format!("Stop idling   {}", fmt_dur(s)), DANGER),
             None => ("Idle this game".to_string(), ACCENT),
         };
         let btn = egui::Button::new(RichText::new(label).size(16.0).color(BG).strong()).fill(fill).corner_radius(8);
         if ui.add_sized([ui.available_width(), 40.0], btn).clicked() {
             if idle.is_some() { self.stop_idle(appid) } else { self.start_idle(appid) }
+        }
+        if paused {
+            ui.label(RichText::new("Steam stopped this idle, or the game is running. It starts again by itself after the game is closed.").color(MUTED));
         }
         ui.add_space(14.0);
         ui.separator();
@@ -733,6 +812,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = &ui.ctx().clone();
         self.handle_messages();
+        self.watch_idles();
         if !self.idling.is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_secs(1));
         }

@@ -60,14 +60,27 @@ pub fn save_names(names: &BTreeMap<u32, String>) {
     let _ = std::fs::write(names_cache_path(), serde_json::to_string_pretty(&m).unwrap_or_default());
 }
 
+fn libraries(steam: &Path) -> Vec<PathBuf> {
+    let folders = std::fs::read_to_string(steam.join("steamapps/libraryfolders.vdf")).unwrap_or_default();
+    let mut libs: Vec<PathBuf> = vdf_values(&folders, "path").map(PathBuf::from).collect();
+    libs.push(steam.to_path_buf());
+    libs
+}
+
+/// Install folder of an installed game, from its appmanifest.
+pub fn install_dir(appid: u32) -> Option<PathBuf> {
+    libraries(&steam_dir()).into_iter().find_map(|lib| {
+        let text = std::fs::read_to_string(lib.join(format!("steamapps/appmanifest_{appid}.acf"))).ok()?;
+        let dir = vdf_values(&text, "installdir").next().filter(|d| !d.is_empty())?;
+        Some(lib.join("steamapps/common").join(dir))
+    })
+}
+
 pub fn scan(names: &BTreeMap<u32, String>) -> Vec<Game> {
     let steam = steam_dir();
     let mut found: BTreeMap<u32, String> = BTreeMap::new();
 
-    let folders = std::fs::read_to_string(steam.join("steamapps/libraryfolders.vdf")).unwrap_or_default();
-    let mut libs: Vec<PathBuf> = vdf_values(&folders, "path").map(PathBuf::from).collect();
-    libs.push(steam.clone());
-    for lib in libs {
+    for lib in libraries(&steam) {
         let Ok(rd) = std::fs::read_dir(lib.join("steamapps")) else { continue };
         for e in rd.flatten() {
             let f = e.file_name().to_string_lossy().to_string();

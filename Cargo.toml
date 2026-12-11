@@ -1,6 +1,6 @@
 [package]
 name = "steamfarm"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
 license = "MIT"
 description = "Farm de horas e gerenciador de conquistas da Steam"
@@ -17,6 +17,7 @@ windows = { version = "0.62", features = [
     "Win32_Media_Audio",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Variant",
     "Win32_System_Power",
     "Win32_System_Registry",

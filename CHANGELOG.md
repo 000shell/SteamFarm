@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.2.0 - 2026-12-11
+
+### Fixed
+- When Steam stopped an idle (the Stop button in Steam, or launching the real game), SteamFarm kept showing the game as idling and its timer kept running. It now notices right away and marks the game as **Paused**.
+
+### Added
+- **Auto-resume**: a paused game starts idling again by itself. SteamFarm waits while the game is running, then resumes about 10 seconds after you close it. If the game never starts, it resumes after 20 seconds. Use **Stop idling** in SteamFarm to stop for good.
+
 ## 1.1.0 - 2026-12-10
 
 ### Added

@@ -21,6 +21,7 @@ Requirements:
 - **Idle all**: idles up to 32 games at once. That is the most Steam counts at the same time.
 - **Stop all**: stops every idling game.
 - Each idling game shows a timer on its card. Closing SteamFarm stops all idling.
+- **Play while farming**: if you press Stop in Steam to play a game you were idling, the card shows **PAUSED**. When you close the game, SteamFarm starts idling it again by itself. To stop for good, use **Stop idling** in SteamFarm.
 
 The time is recorded by Steam itself, the same way as real play. For example, 4 minutes of idling Far Cry 3 added 4 minutes to its playtime.
 
